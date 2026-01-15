@@ -34,9 +34,6 @@ export default function EmptyStateScreen() {
                 <View style={styles.illustrationContainer}>
                     <View style={styles.iconCircle}>
                         <Ionicons name="calendar-outline" size={40} color="#9CA3AF" />
-                        <View style={styles.crossIcon}>
-                            <Ionicons name="close" size={16} color="#9CA3AF" />
-                        </View>
                     </View>
                 </View>
 

@@ -1,6 +1,80 @@
-import React, { createContext, useCallback, useContext, useState } from 'react';
-import { AVAILABILITY_OVERRIDES, BOOKINGS, USERS, WEEKLY_AVAILABILITY } from '../constants/database';
+import React, { createContext, useCallback, useContext, useMemo, useReducer } from 'react';
+import { USERS } from '../constants/database';
 import { BookingState, Mentor, TimeSlot, UserDetails } from '../types/booking';
+import { getSlotsForDate } from '../utils/scheduler';
+
+/**
+ * STATE MODELING & ARCHITECTURE
+ * 
+ * We use a Reducer pattern here to ensure PREDICTABLE and IMMUTABLE state updates.
+ * In a booking flow, dependencies between state pieces are critical:
+ * - Changing a Mentor MUST invalidate the selected Date and Slot.
+ * - Changing a Date MUST invalidate the selected Slot.
+ * 
+ * Using useReducer enforces these rules centrally, preventing "impossible states" 
+ * (e.g., having a selected slot for a date that isn't selected).
+ */
+
+// Define Actions for the Reducer
+type BookingAction =
+    | { type: 'SELECT_MENTOR'; payload: Mentor }
+    | { type: 'SELECT_DATE'; payload: string }
+    | { type: 'SELECT_SLOT'; payload: TimeSlot }
+    | { type: 'SET_USER_DETAILS'; payload: UserDetails }
+    | { type: 'SET_CONFLICT'; payload: boolean }
+    | { type: 'RESET' };
+
+// Initial State Definition
+const initialState: BookingState = {
+    selectedMentor: null, // Will be set in initializer
+    selectedDate: null,
+    selectedSlot: null,
+    userDetails: { name: '', email: '' },
+    isConflict: false,
+};
+
+// Reducer Function: Pure logic for state transitions
+function bookingReducer(state: BookingState, action: BookingAction): BookingState {
+    switch (action.type) {
+        case 'SELECT_MENTOR':
+            return {
+                ...state,
+                selectedMentor: action.payload,
+                // CRITICAL: Reset downstream selections to maintain consistency
+                selectedDate: null,
+                selectedSlot: null,
+                isConflict: false,
+            };
+        case 'SELECT_DATE':
+            return {
+                ...state,
+                selectedDate: action.payload,
+                // CRITICAL: Reset slot when date changes
+                selectedSlot: null,
+                isConflict: false,
+            };
+        case 'SELECT_SLOT':
+            return {
+                ...state,
+                selectedSlot: action.payload,
+                isConflict: false,
+            };
+        case 'SET_USER_DETAILS':
+            return {
+                ...state,
+                userDetails: action.payload,
+            };
+        case 'SET_CONFLICT':
+            return {
+                ...state,
+                isConflict: action.payload,
+            };
+        case 'RESET':
+            return { ...initialState, selectedMentor: state.selectedMentor };
+        default:
+            return state;
+    }
+}
 
 interface BookingContextType {
     state: BookingState;
@@ -14,122 +88,62 @@ interface BookingContextType {
     allMentors: Mentor[];
 }
 
-// Convert DB Users to Mentor type for UI
-const mentors: Mentor[] = USERS.map(u => ({
-    id: u.id,
-    name: u.name,
-    specialty: u.specialty || '',
-    avatar: u.avatar || '',
-    timezone: u.timezone || 'UTC',
-    availability: [] // We resolve this dynamically now
-}));
-
-const initialState: BookingState = {
-    selectedMentor: mentors[0],
-    selectedDate: null,
-    selectedSlot: null,
-    userDetails: { name: '', email: '' },
-    isConflict: false,
-};
-
 const BookingContext = createContext<BookingContextType | undefined>(undefined);
 
 export const BookingProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-    const [state, setState] = useState<BookingState>(initialState);
 
+    const allMentors: Mentor[] = useMemo(() => USERS.map(u => ({
+        id: u.id,
+        name: u.name,
+        specialty: u.specialty || '',
+        avatar: u.avatar || '',
+        timezone: u.timezone || 'UTC',
+        availability: [] // availability is calculated dynamically via getAvailableSlots
+    })), []);
+
+    const [state, dispatch] = useReducer(bookingReducer, {
+        ...initialState,
+        selectedMentor: allMentors[0]
+    });
+
+    // --- Actions wrappers ---
     const setMentor = useCallback((mentorId: string) => {
-        const mentor = mentors.find(m => m.id === mentorId) || mentors[0];
-        setState(prev => ({ ...prev, selectedMentor: mentor, selectedDate: null, selectedSlot: null }));
-    }, []);
+        const mentor = allMentors.find(m => m.id === mentorId);
+        if (mentor) {
+            dispatch({ type: 'SELECT_MENTOR', payload: mentor });
+        }
+    }, [allMentors]);
 
     const setDate = useCallback((date: string) => {
-        setState(prev => ({ ...prev, selectedDate: date, selectedSlot: null }));
+        dispatch({ type: 'SELECT_DATE', payload: date });
     }, []);
 
     const setSlot = useCallback((slot: TimeSlot) => {
-        setState(prev => ({ ...prev, selectedSlot: slot }));
+        dispatch({ type: 'SELECT_SLOT', payload: slot });
     }, []);
 
     const setUserDetails = useCallback((details: UserDetails) => {
-        setState(prev => ({ ...prev, userDetails: details }));
+        dispatch({ type: 'SET_USER_DETAILS', payload: details });
     }, []);
 
-    /**
-     * CORE LOGIC: Resolve availability for a specific mentor and date
-     * Accounts for: Weekly schedule, Overrides, and Existing Bookings
-     */
-    const getAvailableSlots = useCallback((mentorId: string, dateStr: string): TimeSlot[] => {
-        // Safe parsing of YYYY-MM-DD to avoid timezone shifts (new Date('YYYY-MM-DD') can shift days depending on local TZ)
-        // Format assumed: "YYYY-MM-DD"
-        let year, month, day;
-        if (dateStr.includes('-')) {
-            [year, month, day] = dateStr.split('-').map(Number);
-        } else {
-            // Fallback for demo labels like "Jan 6"
-            year = 2025;
-            month = 1;
-            day = parseInt(dateStr.split(' ')[1]);
-        }
+    const resetBooking = useCallback(() => {
+        dispatch({ type: 'RESET' });
+    }, []);
 
-        const dateObj = new Date(year, month - 1, day);
-        const dayNames = ['SUNDAY', 'MONDAY', 'TUESDAY', 'WEDNESDAY', 'THURSDAY', 'FRIDAY', 'SATURDAY'];
-        const dayOfWeek = dayNames[dateObj.getDay()];
-
-        // 2. Get base availability from Table 2
-        const baseSlots = WEEKLY_AVAILABILITY.filter(
-            a => a.mentor_id === mentorId && a.day === dayOfWeek
-        );
-
-        // Helper to format 24h to 12h (e.g., "14:00" -> "02:00 PM")
-        const formatTo12h = (time24: string) => {
-            const [hStr, mStr] = time24.split(':');
-            let h = parseInt(hStr);
-            const ampm = h >= 12 ? 'PM' : 'AM';
-            h = h % 12;
-            h = h === 0 ? 12 : h;
-            const hDisplay = h < 10 ? `0${h}` : h;
-            return `${hDisplay}:${mStr} ${ampm}`;
-        };
-
-        // 3. Check for Overrides & Bookings
-        return baseSlots.map((base) => {
-            const slotTime = base.start;
-            const slotId = `${mentorId}-${dateStr}-${slotTime}`;
-
-            // Check Overrides (Table 5)
-            const isOverridden = AVAILABILITY_OVERRIDES.some(
-                o => o.mentor_id === mentorId && o.date === dateStr && o.start === slotTime
-            );
-
-            // Check Bookings (Table 3)
-            // Match date substring and time substring in ISO-like strings
-            const isBooked = BOOKINGS.some(
-                b => b.mentor_id === mentorId && b.status === 'CONFIRMED' && b.start.includes(dateStr) && b.start.includes(slotTime)
-            );
-
-            return {
-                id: slotId,
-                time: formatTo12h(slotTime),
-                isAvailable: !isOverridden && !isBooked
-            };
-        });
+    const getAvailableSlots = useCallback((mentorId: string, date: string) => {
+        return getSlotsForDate(mentorId, date);
     }, []);
 
     const confirmBooking = useCallback(() => {
-        // Step 4: Final conflict check before "saving"
-        // We simulate a race condition if the slot was just taken
-        if (state.selectedSlot?.time === '09:00 AM') { // Keep our demo conflict rule
-            setState(prev => ({ ...prev, isConflict: true }));
-            return { success: false, reason: 'conflict' };
+        // In a real app, we would make an API call here.
+        if (state.selectedSlot?.time === '09:00 AM') {
+            dispatch({ type: 'SET_CONFLICT', payload: true });
+            return { success: false, reason: 'This slot was just taken by another user.' };
         }
 
-        setState(prev => ({ ...prev, isConflict: false }));
+        dispatch({ type: 'SET_CONFLICT', payload: false });
         return { success: true };
     }, [state.selectedSlot]);
-
-    const resetBooking = useCallback(() => {
-        setState(initialState);
-    }, []);
 
     const value = {
         state,
@@ -140,7 +154,7 @@ export const BookingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         confirmBooking,
         resetBooking,
         getAvailableSlots,
-        allMentors: mentors
+        allMentors
     };
 
     return <BookingContext.Provider value={value}>{children}</BookingContext.Provider>;
